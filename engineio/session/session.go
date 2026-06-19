@@ -195,15 +195,29 @@ func (s *Session) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
+// Bound the retry loops in nextReader/nextWriter below. A persistent
+// read/write deadline (PingTimeout) surfaces as a Temporary()==true error that
+// is sticky in the underlying connection and never recovers. The original bare
+// `continue` therefore spun a CPU core at 100% per stuck connection and never
+// returned, so the connection was never closed (CPU pegged + goroutine leak).
+// We retry temporary errors a bounded number of times with a short backoff
+// (this comfortably covers a transport-upgrade transient) and then return the
+// error, letting the caller close the dead connection.
+const (
+	maxTemporaryRetries   = 50
+	temporaryRetryBackoff = 10 * time.Millisecond
+)
+
 func (s *Session) nextReader() (frame.Type, packet.Type, io.ReadCloser, error) {
-	for {
+	for i := 0; ; i++ {
 		s.upgradeLocker.RLock()
 		conn := s.conn
 		s.upgradeLocker.RUnlock()
 
 		ft, pt, r, err := conn.NextReader()
 		if err != nil {
-			if op, ok := err.(payload.Error); ok && op.Temporary() {
+			if op, ok := err.(payload.Error); ok && op.Temporary() && i < maxTemporaryRetries {
+				time.Sleep(temporaryRetryBackoff)
 				continue
 			}
 			return 0, 0, nil, err
@@ -213,14 +227,15 @@ func (s *Session) nextReader() (frame.Type, packet.Type, io.ReadCloser, error) {
 }
 
 func (s *Session) nextWriter(ft frame.Type, pt packet.Type) (io.WriteCloser, error) {
-	for {
+	for i := 0; ; i++ {
 		s.upgradeLocker.RLock()
 		conn := s.conn
 		s.upgradeLocker.RUnlock()
 
 		w, err := conn.NextWriter(ft, pt)
 		if err != nil {
-			if op, ok := err.(payload.Error); ok && op.Temporary() {
+			if op, ok := err.(payload.Error); ok && op.Temporary() && i < maxTemporaryRetries {
+				time.Sleep(temporaryRetryBackoff)
 				continue
 			}
 			return nil, err
