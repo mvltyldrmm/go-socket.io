@@ -218,6 +218,12 @@ func (s *Server) serveConn(conn engineio.Conn) {
 	c := newConn(conn, s.handlers)
 	if err := c.connect(); err != nil {
 		_ = c.Close()
+		// Remove the session from the engine so it is not retained after a
+		// failed connect (e.g. the OnConnect handler rejecting the client).
+		// Otherwise the session, its transport connection and the associated
+		// buffers leak, because serveRead/serveWrite/serveError are never
+		// started for this connection and thus never run their cleanup defer.
+		s.engine.Remove(c.ID())
 		if root, ok := s.handlers.Get(rootNamespace); ok && root.onError != nil {
 			root.onError(nil, err)
 		}
